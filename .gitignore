@@ -1,0 +1,22 @@
+# Local environment and secrets
+.env
+.env.*
+!.env.sample
+*.key
+*.pem
+api-key
+API_KEY
+
+# Runtime state
+*.log
+*.pid
+.pytest_cache/
+__pycache__/
+*.pyc
+
+# Model weights are never committed
+models/
+*.safetensors
+*.safetensors.index.json
+*.bin
+*.gguf
