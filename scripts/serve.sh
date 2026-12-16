@@ -31,6 +31,11 @@ ENABLE_PREFIX_CACHING="${ENABLE_PREFIX_CACHING:-1}"
 ASYNC_SCHEDULING="${ASYNC_SCHEDULING:-1}"
 DISABLE_FLASHINFER_AUTOTUNE="${DISABLE_FLASHINFER_AUTOTUNE:-1}"
 SHM_SIZE="${SHM_SIZE:-16g}"
+RESTART_POLICY="${RESTART_POLICY:-unless-stopped}"
+HEALTH_INTERVAL="${HEALTH_INTERVAL:-30s}"
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-10s}"
+HEALTH_RETRIES="${HEALTH_RETRIES:-3}"
+HEALTH_START_PERIOD="${HEALTH_START_PERIOD:-1200s}"
 CONTAINER_PORT="8000"
 
 # ---- config validation ----------------------------------------------------
@@ -46,6 +51,14 @@ fi
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || die "invalid PORT: $PORT"
 [[ "$GPU_ID" =~ ^[0-9]+$ ]] || die "GPU_ID must be a numeric index (got $GPU_ID)"
 [[ "$MTP_K" =~ ^[0-4]$ ]] || die "MTP_K must be 0, 1, 2, 3 or 4"
+case "$RESTART_POLICY" in
+    unless-stopped | always | on-failure | no) ;;
+    *) die "unsupported RESTART_POLICY=$RESTART_POLICY (use unless-stopped)" ;;
+esac
+for _duration in "$HEALTH_INTERVAL" "$HEALTH_TIMEOUT" "$HEALTH_START_PERIOD"; do
+    [[ "$_duration" =~ ^[1-9][0-9]*[smh]$ ]] || die "invalid healthcheck duration: $_duration"
+done
+[[ "$HEALTH_RETRIES" =~ ^[1-9][0-9]*$ ]] || die "HEALTH_RETRIES must be a positive integer"
 case "$KV_CACHE_DTYPE" in
     fp8 | fp8_e4m3 | fp8_e5m2) ;;
     nvfp4)
@@ -55,14 +68,12 @@ case "$KV_CACHE_DTYPE" in
 esac
 
 API_KEY="$(api_key || true)"
-if [[ "$BIND_HOST" != "127.0.0.1" && "$BIND_HOST" != "localhost" && -z "$API_KEY" && "$ALLOW_INSECURE" != "1" ]]; then
-    die "refusing to bind $BIND_HOST without an API key; set API_KEY_FILE or ALLOW_INSECURE=1"
-fi
+validate_bind_auth "$API_KEY"
 
 # ---- runtime preflight ----------------------------------------------------
 if [[ "${DRY_RUN:-0}" != "1" ]]; then
-    require_cmd docker
-    docker info >/dev/null 2>&1 || die "Docker daemon is not reachable (need docker daemon + NVIDIA container runtime)"
+    require_cmd "$DOCKER_BIN"
+    "$DOCKER_BIN" info >/dev/null 2>&1 || die "Docker daemon is not reachable (need docker daemon + NVIDIA container runtime)"
     require_cmd nvidia-smi
     need_dir "$MODEL_DIR"
     need_file "$MODEL_DIR/config.json"
@@ -111,13 +122,20 @@ if (( MTP_K > 0 )); then
 fi
 
 # ---- docker args ----------------------------------------------------------
+HEALTHCHECK_CMD="python3 -c \"import sys,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:${CONTAINER_PORT}/health',timeout=4); sys.exit(0 if r.status==200 else 1)\""
 DOCKER_ARGS=(
-    run --rm --name "$CONTAINER_NAME"
+    run --name "$CONTAINER_NAME"
+    --restart "$RESTART_POLICY"
     --gpus "\"device=${GPU_ID}\""
     --ipc=host
     --shm-size "$SHM_SIZE"
     -p "${BIND_HOST}:${PORT}:${CONTAINER_PORT}"
     -v "${MODEL_DIR}:${MODEL_MOUNT}:ro"
+    --health-cmd "$HEALTHCHECK_CMD"
+    --health-interval "$HEALTH_INTERVAL"
+    --health-timeout "$HEALTH_TIMEOUT"
+    --health-retries "$HEALTH_RETRIES"
+    --health-start-period "$HEALTH_START_PERIOD"
     -e VLLM_PLE_CPU_OFFLOAD=1
     -e VLLM_USE_FLASHINFER_SAMPLER=0
     -e VLLM_USE_RUST_FRONTEND=0
@@ -126,9 +144,9 @@ DOCKER_ARGS=(
 [[ -n "$API_KEY" ]] && DOCKER_ARGS+=(-e "VLLM_API_KEY=$API_KEY")
 [[ "${DETACH:-0}" == "1" ]] && DOCKER_ARGS+=(-d)
 
-CMD=(docker "${DOCKER_ARGS[@]}" "$IMAGE" "${VLLM_ARGS[@]}")
+CMD=("$DOCKER_BIN" "${DOCKER_ARGS[@]}" "$IMAGE" "${VLLM_ARGS[@]}")
 
-log "image=$IMAGE gpu=$GPU_ID tp=$TP_SIZE max-num-seqs=$MAX_NUM_SEQS max-model-len=$MAX_MODEL_LEN util=$GPU_MEM_UTIL mtp=$MTP_K"
+log "image=$IMAGE gpu=$GPU_ID tp=$TP_SIZE max-num-seqs=$MAX_NUM_SEQS max-model-len=$MAX_MODEL_LEN util=$GPU_MEM_UTIL mtp=$MTP_K restart=$RESTART_POLICY"
 if [[ "${DRY_RUN:-0}" == "1" ]]; then
     printf '%q ' "${CMD[@]}" | sed -E 's/(VLLM_API_KEY=)[^ ]+/\1<redacted>/g'
     printf '\n'

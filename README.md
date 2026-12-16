@@ -43,7 +43,7 @@ cp .env.sample .env
 
 ./scripts/download.sh          # ModelScope download + per-file size verification
 docker pull vllm/vllm-openai:qwen4
-./start.sh --wait              # cold load can take several minutes
+./start.sh --wait              # cold load can take several minutes; starts watchdog
 ./scripts/healthcheck.sh
 ./scripts/smoke.sh
 python3 scripts/check_2concurrency.py
@@ -53,8 +53,56 @@ Stop / logs:
 
 ```bash
 docker logs -f qwen4-35b-a3b-1x4090
-./stop.sh
+tail -f "$LOG_DIR/watchdog.log"
+./stop.sh                      # stops watchdog + container (keeps container)
+./stop.sh --remove             # also removes the container
 ```
+
+## Crash protection
+
+The container is persistent (`--name qwen4-35b-a3b-1x4090`, no `--rm`,
+`restart: unless-stopped`) and carries a Docker healthcheck against
+`http://127.0.0.1:8000/health` (`HEALTH_START_PERIOD=1200s` for cold load).
+
+- **Process crash / OOM exit**: Docker restarts the container (`unless-stopped`).
+- **Hung process (running but unhealthy)**: Docker does not restart unhealthy
+  containers, so `start.sh` launches `scripts/watchdog.sh` in the background
+  (pid/lock in `$LOG_DIR/watchdog.pid`, log in `$LOG_DIR/watchdog.log`). The
+  watchdog polls container state and runs `docker restart -t 90` when the
+  health status is `unhealthy` (or the container is `exited`/`dead`), with a
+  60s cooldown to avoid restart storms.
+- **Host reboot / daemon restart**: Docker starts the container again after
+  the daemon comes back. For the watchdog too, install the systemd user unit:
+
+```bash
+./scripts/install_watchdog.sh          # renders deploy/systemd + enable --now
+loginctl enable-linger "$USER"         # optional: start watchdog at boot
+./scripts/install_watchdog.sh --uninstall
+```
+
+`compose.yaml` provides the same persistent container, GPU pin, tuning
+profile, restart policy and healthcheck declaratively. Use the
+`scripts/compose.sh` frontend, which enforces the same non-loopback API-key
+guard as `serve.sh` and resolves `API_KEY_FILE` into `VLLM_API_KEY`:
+
+```bash
+./scripts/compose.sh up -d
+./scripts/compose.sh ps
+./scripts/compose.sh logs -f
+./scripts/compose.sh down
+```
+
+Raw `docker compose up -d` cannot read `API_KEY_FILE` contents or run the
+auth guard, so only use it with the default loopback bind or with
+`VLLM_API_KEY` set in `.env`/the environment.
+
+Command-line environment variables override `.env` (for example
+`START_WATCHDOG=0 ./start.sh` disables the watchdog even when `.env` sets
+`START_WATCHDOG="1"`). If systemd or compose manages the watchdog/container,
+use `START_WATCHDOG=0 ./start.sh` to avoid launching a second watchdog instance
+(the PID/lock guard also refuses duplicates). See
+[docs/operations.md](docs/operations.md#crash-protection-and-recovery) for the
+full recovery runbook.
 
 Check the exact launch command without starting anything:
 
@@ -77,14 +125,19 @@ Served model id is `qwen4-35b-a3b`. Reasoning effort accepts `xhigh`, `high`
 
 ```text
 .env.sample                  configuration template (copy to .env)
-start.sh / stop.sh           background start (--wait for /health) and stop
+compose.yaml                 declarative deployment (restart + healthcheck)
+start.sh / stop.sh           start (--wait, launches watchdog) / stop container+watchdog
 scripts/serve.sh             docker run command + parameter validation (DRY_RUN=1)
+scripts/compose.sh           compose frontend: bind-auth guard + API_KEY_FILE -> VLLM_API_KEY
+scripts/watchdog.sh          unhealthy/down detector -> docker restart with cooldown
+scripts/install_watchdog.sh  install/uninstall the systemd user unit
+deploy/systemd/              qwen4-watchdog.service.in template
 scripts/download.py/.sh      ModelScope parallel downloader + size verification
-scripts/healthcheck.sh       /health, /v1/models, GPU 4 occupancy
+scripts/healthcheck.sh       /health, /v1/models, GPU 4, container health, watchdog
 scripts/smoke.sh             minimal chat completion
 scripts/check_2concurrency.py  3 simultaneous requests, asserts peak running <= 2
-docs/operations.md           operations, parameter rationale, tuning ladder
-tests/test_deploy.py         static config / dry-run checks
+docs/operations.md           operations, recovery, parameter rationale, tuning ladder
+tests/test_deploy.py         static config / dry-run / watchdog checks
 ```
 
 ## Notes

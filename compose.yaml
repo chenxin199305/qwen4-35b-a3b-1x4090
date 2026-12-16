@@ -1,0 +1,92 @@
+# Declarative alternative to scripts/serve.sh: same image, GPU pin, tuning
+# profile, persistent restart policy and Docker healthcheck. Values are read
+# from .env (with the same defaults as .env.sample / serve.sh).
+#
+#   ./scripts/compose.sh up -d     # preferred: guard + API_KEY_FILE support
+#   ./scripts/compose.sh ps
+#   ./scripts/compose.sh logs -f
+#   ./scripts/compose.sh down      # stop + remove container
+#
+# Auth: this file only forwards ${VLLM_API_KEY:-} and cannot read API_KEY_FILE
+# contents or run serve.sh's non-loopback bind guard by itself. Use
+# scripts/compose.sh (preferred), which enforces the same guard as serve.sh and
+# exports VLLM_API_KEY from API_KEY_FILE/VLLM_API_KEY. If invoking docker compose
+# directly, keep BIND_HOST loopback or put VLLM_API_KEY in .env/environment.
+#
+# Note: serve.sh also performs tuning validation (TP_SIZE=1, MAX_NUM_SEQS<=2,
+# FP8 KV on Ada, healthcheck settings); keep values in .env within those
+# constraints when using compose. Pair with scripts/watchdog.sh (or the systemd
+# user unit) because Docker does not restart unhealthy containers.
+services:
+  qwen4:
+    image: ${IMAGE:-vllm/vllm-openai:qwen4}
+    container_name: ${CONTAINER_NAME:-qwen4-35b-a3b-1x4090}
+    restart: unless-stopped
+    stop_grace_period: 90s
+    ipc: host
+    shm_size: ${SHM_SIZE:-16g}
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-12345}:8000"
+    volumes:
+      - "${MODEL_DIR:-/tmp/models/Qwen4-35B-A3B-FP8}:${MODEL_MOUNT:-/models/qwen4}:ro"
+    environment:
+      VLLM_PLE_CPU_OFFLOAD: "1"
+      VLLM_USE_FLASHINFER_SAMPLER: "0"
+      VLLM_USE_RUST_FRONTEND: "0"
+      VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+      VLLM_API_KEY: "${VLLM_API_KEY:-}"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+              device_ids: ["${GPU_ID:-4}"]
+    command:
+      - --model
+      - ${MODEL_MOUNT:-/models/qwen4}
+      - --served-model-name
+      - ${SERVED_MODEL_NAME:-qwen4-35b-a3b}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --trust-remote-code
+      - --tensor-parallel-size
+      - ${TP_SIZE:-1}
+      - --max-model-len
+      - ${MAX_MODEL_LEN:-131072}
+      - --gpu-memory-utilization
+      - ${GPU_MEM_UTIL:-0.94}
+      - --max-num-seqs
+      - ${MAX_NUM_SEQS:-2}
+      - --max-num-batched-tokens
+      - ${MAX_NUM_BATCHED_TOKENS:-4096}
+      - --watermark
+      - ${WATERMARK:-0.05}
+      - --long-prefill-token-threshold
+      - ${LONG_PREFILL_THRESHOLD:-4096}
+      - --kv-cache-dtype
+      - ${KV_CACHE_DTYPE:-fp8_e4m3}
+      - --attention-config.indexer_kv_dtype
+      - ${INDEXER_KV_DTYPE:-fp8}
+      - --enable-auto-tool-choice
+      - --reasoning-parser
+      - qwen4
+      - --tool-call-parser
+      - qwen4
+      - --enable-prefix-caching
+      - --async-scheduling
+      - --disable-flashinfer-autotune
+      - --speculative-config
+      - '{"method":"mtp","num_speculative_tokens":${MTP_K:-3},"index_share_for_mtp_iteration":true}'
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python3 -c "import sys,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4); sys.exit(0 if r.status==200 else 1)"
+      interval: ${HEALTH_INTERVAL:-30s}
+      timeout: ${HEALTH_TIMEOUT:-10s}
+      retries: ${HEALTH_RETRIES:-3}
+      start_period: ${HEALTH_START_PERIOD:-1200s}

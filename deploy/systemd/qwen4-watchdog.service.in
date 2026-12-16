@@ -1,0 +1,14 @@
+[Unit]
+Description=Qwen4 35B A3B vLLM Docker container watchdog
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=@REPO_DIR@
+Environment=ENV_FILE=@REPO_DIR@/.env
+ExecStart=/bin/bash "@REPO_DIR@/scripts/watchdog.sh"
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target
