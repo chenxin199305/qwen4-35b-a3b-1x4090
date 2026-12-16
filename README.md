@@ -4,6 +4,14 @@ Deployment recipe for the official `Qwen/Qwen4-35B-A3B-FP8` checkpoint with the
 official `vllm/vllm-openai:qwen4` image on a single modded 48GB RTX 4090,
 pinned to **GPU 4** and tuned for **at most 2 concurrent requests**.
 
+Two deployment paths share the same model, GPU pin, port and tuning:
+
+- **Container (default)**: `compose.yaml`, `start.sh`, `scripts/serve.sh` with
+  `vllm/vllm-openai:qwen4`.
+- **Native (no Docker)**: source-built vLLM 0.34.0 + PR #71659 in an isolated
+  venv, managed by supervisord. Scripts, templates and runbook live in
+  [`deploy/native/`](deploy/native/README.md).
+
 ## Why this configuration
 
 - **Official FP8 checkpoint** (`Qwen/Qwen4-35B-A3B-FP8`): ~39.7GB GPU-resident
@@ -110,6 +118,42 @@ Check the exact launch command without starting anything:
 DRY_RUN=1 ./scripts/serve.sh
 ```
 
+## Native deployment (no Docker)
+
+When Docker or the official image is unavailable, the native path runs the same
+model on GPU 4 at `127.0.0.1:12345` from a Python 3.11 venv under supervisord.
+The pip vLLM 0.35 wheel lacks `Qwen4MoeForConditionalGeneration`, so the host
+used a source build of vLLM v0.34.0 + PR #71659 (commit
+`dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14`) with the SM89 patch, installed into
+`/tmp/qwen4-vllm-venv`. Sanitized copies of the host launcher, process-group
+wrapper, supervisor config template and env sample are in
+[`deploy/native/`](deploy/native/README.md); the full install/build summary,
+recovery verification and caveats are in
+[docs/operations.md](docs/operations.md#native-deployment-non-docker).
+
+```bash
+./scripts/download.sh          # same weights at /tmp/models/Qwen4-35B-A3B-FP8
+# build/install the v0.34.0 + PR #71659 wheel into /tmp/qwen4-vllm-venv (see deploy/native/README.md)
+QWEN4_HOME=/opt/qwen4 INSTALL_SUPERVISOR_LINK=1 ./deploy/native/install.sh
+# edit /opt/qwen4/.env if paths/port/tuning differ (template: deploy/native/env.sample)
+DRY_RUN=1 /opt/qwen4/bin/serve-qwen4.sh   # preview effective command
+
+SCTL="/etc/dsw/runtime/bin/supervisorctl -c /etc/dsw/sys_configs/supervisor.conf"
+$SCTL reread && $SCTL update qwen4-vllm
+$SCTL status qwen4-vllm
+$SCTL restart qwen4-vllm
+tail -f /opt/qwen4/logs/vllm.log
+```
+
+`supervisord` runs `/opt/qwen4/bin/supervised /opt/qwen4/bin/serve-qwen4.sh`
+with `autorestart=true`; the wrapper runs vLLM in its own process group, reaps
+descendants on exit, and uses `PR_SET_PDEATHSIG` so a killed wrapper does not
+leave an orphan listener. Host notes: cold start is ~6 min (warm restart ~1
+min), and the KV pool at `gpu-memory-utilization 0.94` gives
+`Maximum concurrency for 131072 tokens per request: 1.08x` (2.48 GiB ->
+141,740 tokens), so two simultaneous full-128K prompts queue; short/medium
+requests run 2 concurrent sequences fine.
+
 ## Client call
 
 ```bash
@@ -132,6 +176,8 @@ scripts/compose.sh           compose frontend: bind-auth guard + API_KEY_FILE ->
 scripts/watchdog.sh          unhealthy/down detector -> docker restart with cooldown
 scripts/install_watchdog.sh  install/uninstall the systemd user unit
 deploy/systemd/              qwen4-watchdog.service.in template
+deploy/native/               native (non-Docker) path: serve-qwen4.sh, supervised, env.sample,
+                             supervisor-qwen4-vllm.conf.in, install.sh, README.md runbook
 scripts/download.py/.sh      ModelScope parallel downloader + size verification
 scripts/healthcheck.sh       /health, /v1/models, GPU 4, container health, watchdog
 scripts/smoke.sh             minimal chat completion

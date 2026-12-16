@@ -1,8 +1,10 @@
 """Static checks for the 1x4090 / 2-concurrency deployment configuration."""
 from __future__ import annotations
 
+import os
 import pathlib
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -502,3 +504,312 @@ def test_watchdog_exits_promptly_on_sigterm(tmp_path):
     assert proc.returncode == 0, stderr
     assert elapsed < 2.0, f"watchdog took {elapsed:.2f}s to exit on SIGTERM"
     assert not pid_file.exists()
+
+
+NATIVE = REPO / "deploy" / "native"
+
+
+def write_native_env(tmp_path: pathlib.Path, **overrides: str) -> pathlib.Path:
+    values = {
+        "VENV": "/tmp/qwen4-vllm-venv",
+        "MODEL_PATH": "/tmp/models/Qwen4-35B-A3B-FP8",
+        "SERVED_MODEL_NAME": "qwen4-35b-a3b",
+        "CUDA_VISIBLE_DEVICES": "4",
+        "CUDA_HOME": "/usr/local/cuda-12.9",
+        "BIND_HOST": "127.0.0.1",
+        "PORT": "12345",
+        "TENSOR_PARALLEL_SIZE": "1",
+        "MAX_MODEL_LEN": "131072",
+        "GPU_MEMORY_UTILIZATION": "0.94",
+        "MAX_NUM_SEQS": "2",
+        "MAX_NUM_BATCHED_TOKENS": "4096",
+        "WATERMARK": "0.05",
+        "LONG_PREFILL_TOKEN_THRESHOLD": "4096",
+        "KV_CACHE_DTYPE": "fp8_e4m3",
+        "INDEXER_KV_DTYPE": "fp8",
+        "MTP_K": "3",
+        "ENABLE_PREFIX_CACHING": "1",
+        "ASYNC_SCHEDULING": "1",
+        "DISABLE_FLASHINFER_AUTOTUNE": "1",
+        "VLLM_PLE_CPU_OFFLOAD": "1",
+        "VLLM_USE_FLASHINFER_SAMPLER": "0",
+        "VLLM_USE_RUST_FRONTEND": "0",
+        "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
+        "API_KEY_FILE": "",
+        "ALLOW_INSECURE": "0",
+    }
+    values.update(overrides)
+    path = tmp_path / "native.env"
+    path.write_text("".join(f'{k}="{v}"\n' for k, v in values.items()))
+    return path
+
+
+def run_native_serve(env_file: pathlib.Path, extra_env: dict | None = None) -> subprocess.CompletedProcess:
+    env = {"PATH": "/usr/bin:/bin", "DRY_RUN": "1", "QWEN4_ENV_FILE": str(env_file)}
+    env.update(extra_env or {})
+    return subprocess.run(
+        ["bash", str(NATIVE / "serve-qwen4.sh")],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        state = pathlib.Path(f"/proc/{pid}/stat").read_text().split()[2]
+    except FileNotFoundError:
+        return False
+    return state != "Z"
+
+
+def test_native_scripts_parse_and_wrapper_compiles():
+    for script in sorted(NATIVE.glob("*.sh")):
+        res = subprocess.run(["bash", "-n", str(script)], text=True, capture_output=True)
+        assert res.returncode == 0, f"{script}: {res.stderr}"
+    supervised = NATIVE / "supervised"
+    compile(supervised.read_text(), str(supervised), "exec")
+
+
+def test_native_env_sample_defaults_and_no_secrets():
+    sample = (NATIVE / "env.sample").read_text()
+    for line in [
+        'VENV="/tmp/qwen4-vllm-venv"',
+        'MODEL_PATH="/tmp/models/Qwen4-35B-A3B-FP8"',
+        'SERVED_MODEL_NAME="qwen4-35b-a3b"',
+        'CUDA_VISIBLE_DEVICES="4"',
+        'BIND_HOST="127.0.0.1"',
+        'PORT="12345"',
+        'TENSOR_PARALLEL_SIZE="1"',
+        'MAX_MODEL_LEN="131072"',
+        'GPU_MEMORY_UTILIZATION="0.94"',
+        'MAX_NUM_SEQS="2"',
+        'MAX_NUM_BATCHED_TOKENS="4096"',
+        'KV_CACHE_DTYPE="fp8_e4m3"',
+        'INDEXER_KV_DTYPE="fp8"',
+        'MTP_K="3"',
+        'VLLM_PLE_CPU_OFFLOAD="1"',
+    ]:
+        assert line in sample
+    active = [line for line in sample.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    assert not any("KEY=" in line and not line.startswith("API_KEY_FILE=\"\"") for line in active)
+    assert "VLLM_API_KEY" not in "\n".join(active)
+
+
+def test_native_dry_run_builds_expected_vllm_command(tmp_path):
+    res = run_native_serve(write_native_env(tmp_path))
+    assert res.returncode == 0, res.stderr
+    out = res.stdout
+    assert "CUDA_VISIBLE_DEVICES=4" in out
+    assert "VLLM_PLE_CPU_OFFLOAD=1" in out
+    assert "VLLM_USE_FLASHINFER_SAMPLER=0" in out
+    assert "VLLM_USE_RUST_FRONTEND=0" in out
+    assert "VLLM_ALLOW_LONG_MAX_MODEL_LEN=1" in out
+    assert "/tmp/qwen4-vllm-venv/bin/vllm serve" in out
+    assert "/tmp/models/Qwen4-35B-A3B-FP8" in out
+    assert "--served-model-name qwen4-35b-a3b" in out
+    assert "--host 127.0.0.1 --port 12345" in out
+    assert "--trust-remote-code" in out
+    assert "--tensor-parallel-size 1" in out
+    assert "--max-num-seqs 2" in out
+    assert "--max-model-len 131072" in out
+    assert "--gpu-memory-utilization 0.94" in out
+    assert "--max-num-batched-tokens 4096" in out
+    assert "--watermark 0.05" in out
+    assert "--long-prefill-token-threshold 4096" in out
+    assert "--kv-cache-dtype fp8_e4m3" in out
+    assert "--attention-config.indexer_kv_dtype fp8" in out
+    assert "--enable-prefix-caching" in out
+    assert "--async-scheduling" in out
+    assert "--disable-flashinfer-autotune" in out
+    assert "--enable-auto-tool-choice" in out
+    assert "--reasoning-parser qwen4" in out
+    assert "--tool-call-parser qwen4" in out
+    assert "num_speculative_tokens\\\":3" in out or 'num_speculative_tokens":3' in out
+    assert "--rm" not in out
+
+
+def test_native_env_sample_runs_dry_run(tmp_path):
+    res = run_native_serve(NATIVE / "env.sample")
+    assert res.returncode == 0, res.stderr
+    assert "--max-num-seqs 2" in res.stdout
+    assert "--max-model-len 131072" in res.stdout
+    assert "--port 12345" in res.stdout
+
+
+def test_native_rejects_unsupported_guards(tmp_path):
+    cases = [
+        ({"MAX_NUM_SEQS": "4"}, "at most 2 concurrent sequences"),
+        ({"TENSOR_PARALLEL_SIZE": "2"}, "TENSOR_PARALLEL_SIZE=1"),
+        ({"KV_CACHE_DTYPE": "nvfp4"}, "SM89"),
+        ({"BIND_HOST": "0.0.0.0"}, "without an API key"),
+        ({"MTP_K": "9"}, "MTP_K must be"),
+        ({"CUDA_VISIBLE_DEVICES": "4,5"}, "single GPU index"),
+    ]
+    for override, needle in cases:
+        res = run_native_serve(write_native_env(tmp_path, **override))
+        assert res.returncode != 0, override
+        assert needle in res.stderr, (override, res.stderr)
+
+
+def test_native_caller_env_overrides_env_file(tmp_path):
+    env_file = write_native_env(tmp_path, PORT="12345", MAX_NUM_SEQS="2", GPU_MEMORY_UTILIZATION="0.94")
+    res = run_native_serve(env_file, {"PORT": "12399", "MAX_NUM_SEQS": "1", "GPU_MEMORY_UTILIZATION": "0.90"})
+    assert res.returncode == 0, res.stderr
+    assert "--port 12399" in res.stdout
+    assert "--max-num-seqs 1" in res.stdout
+    assert "--gpu-memory-utilization 0.9" in res.stdout
+
+
+def test_native_api_key_file_exports_and_redacts(tmp_path):
+    key_file = tmp_path / "api-key"
+    key_file.write_text("super-secret-token\n")
+    env_file = write_native_env(tmp_path, BIND_HOST="0.0.0.0", API_KEY_FILE=str(key_file))
+    res = run_native_serve(env_file)
+    assert res.returncode == 0, res.stderr
+    assert "VLLM_API_KEY=<redacted>" in res.stdout
+    assert "super-secret-token" not in res.stdout
+    assert "super-secret-token" not in res.stderr
+
+
+def test_native_mtp_zero_omits_speculative_config(tmp_path):
+    res = run_native_serve(write_native_env(tmp_path, MTP_K="0"))
+    assert res.returncode == 0, res.stderr
+    assert "--speculative-config" not in res.stdout
+
+
+def test_native_supervisor_template_and_install_dry_run(tmp_path):
+    conf = (NATIVE / "supervisor-qwen4-vllm.conf.in").read_text()
+    for line in [
+        "[program:qwen4-vllm]",
+        "command=@QWEN4_HOME@/bin/supervised @QWEN4_HOME@/bin/serve-qwen4.sh",
+        "directory=@QWEN4_HOME@",
+        "priority=40",
+        "autostart=true",
+        "autorestart=true",
+        "startsecs=30",
+        "startretries=999999",
+        "stopasgroup=true",
+        "killasgroup=true",
+        "stopsignal=TERM",
+        "stopwaitsecs=60",
+        "stdout_logfile=@QWEN4_HOME@/logs/vllm.log",
+        'environment=HOME="@SUPERVISOR_HOME@",TZ="@SUPERVISOR_TZ@",PYTHONUNBUFFERED="1"',
+    ]:
+        assert line in conf
+
+    home = tmp_path / "opt-qwen4"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "QWEN4_HOME": str(home),
+        "SUPERVISOR_HOME": "/home/tester",
+        "SUPERVISOR_TZ": "Asia/Shanghai",
+        "SUPERVISOR_LINK_DIR": str(tmp_path / "conf.d"),
+        "INSTALL_SUPERVISOR_LINK": "1",
+        "DRY_RUN": "1",
+    }
+    res = subprocess.run(["bash", str(NATIVE / "install.sh")], env=env, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
+    assert "DRY_RUN=1" in res.stdout
+    assert str(home / "bin/serve-qwen4.sh") in res.stdout
+    assert str(home / "bin/supervised") in res.stdout
+    assert str(home / "supervisor-qwen4-vllm.conf") in res.stdout
+    assert str(home / ".env") in res.stdout
+    assert not home.exists()
+    assert not (tmp_path / "conf.d").exists()
+
+
+def test_native_install_into_home_preserves_env(tmp_path):
+    home = tmp_path / "opt-qwen4"
+    link_dir = tmp_path / "conf.d"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "QWEN4_HOME": str(home),
+        "SUPERVISOR_HOME": "/home/tester",
+        "SUPERVISOR_TZ": "Asia/Shanghai",
+        "SUPERVISOR_LINK_DIR": str(link_dir),
+        "INSTALL_SUPERVISOR_LINK": "1",
+    }
+    res = subprocess.run(["bash", str(NATIVE / "install.sh")], env=env, text=True, capture_output=True)
+    assert res.returncode == 0, res.stderr
+    serve = home / "bin/serve-qwen4.sh"
+    supervised = home / "bin/supervised"
+    assert serve.is_file() and os.access(serve, os.X_OK)
+    assert supervised.is_file() and os.access(supervised, os.X_OK)
+    conf = (home / "supervisor-qwen4-vllm.conf").read_text()
+    assert f"command={home}/bin/supervised {home}/bin/serve-qwen4.sh" in conf
+    assert f"directory={home}" in conf
+    assert f"stdout_logfile={home}/logs/vllm.log" in conf
+    assert 'environment=HOME="/home/tester",TZ="Asia/Shanghai",PYTHONUNBUFFERED="1"' in conf
+    assert "@QWEN4_HOME@" not in conf and "@SUPERVISOR_HOME@" not in conf and "@SUPERVISOR_TZ@" not in conf
+    env_file = home / ".env"
+    assert env_file.is_file()
+    assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
+    assert 'CUDA_VISIBLE_DEVICES="4"' in env_file.read_text()
+    link = link_dir / "qwen4-vllm.conf"
+    assert link.is_symlink()
+    assert link.resolve() == (home / "supervisor-qwen4-vllm.conf").resolve()
+
+    env_file.write_text("MARKER=keep\n")
+    res_again = subprocess.run(["bash", str(NATIVE / "install.sh")], env=env, text=True, capture_output=True)
+    assert res_again.returncode == 0, res_again.stderr
+    assert env_file.read_text() == "MARKER=keep\n"
+    assert "keeping existing" in res_again.stdout
+
+
+def test_native_supervised_wrapper_propagates_exit_and_reaps_group(tmp_path):
+    supervised = NATIVE / "supervised"
+    res = subprocess.run(
+        [sys.executable, str(supervised), "/bin/sh", "-c", "exit 7"],
+        text=True,
+        capture_output=True,
+    )
+    assert res.returncode == 7, res.stderr
+
+    pidfile = tmp_path / "child.pid"
+    res_bg = subprocess.run(
+        [
+            sys.executable,
+            str(supervised),
+            "/bin/bash",
+            "-c",
+            'sleep 30 & echo $! > "$PIDFILE"; exit 0',
+        ],
+        env={"PATH": "/usr/bin:/bin", "PIDFILE": str(pidfile)},
+        text=True,
+        capture_output=True,
+    )
+    assert res_bg.returncode == 0, res_bg.stderr
+    pid = int(pidfile.read_text().strip())
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        if not _pid_alive(pid):
+            break
+        time.sleep(0.05)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        raise AssertionError("descendant survived supervised wrapper exit")
+
+
+def test_docs_document_native_deployment():
+    readme = (REPO / "README.md").read_text()
+    ops = (REPO / "docs/operations.md").read_text()
+    native_readme = (NATIVE / "README.md").read_text()
+    assert "deploy/native" in readme
+    assert "deploy/native" in ops
+    for needle in [
+        "Qwen4MoeForConditionalGeneration",
+        "v0.34.0",
+        "PR #71659",
+        "1.08x",
+        "6 min",
+        "supervisorctl",
+        "autorestart=true",
+        "fp8_e4m3",
+    ]:
+        assert needle in ops, needle
+        assert needle in native_readme, needle
+    assert "deploy/native/env.sample" in (REPO / ".env.sample").read_text()

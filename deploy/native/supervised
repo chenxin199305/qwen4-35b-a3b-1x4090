@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Process-group supervisor wrapper for supervisord-managed services.
+
+Runs the command in its own session/process group.  When the command exits
+(or is killed) every descendant in its group is terminated so the restart
+never races an orphan listener.  If this wrapper itself is SIGKILLed the
+kernel delivers SIGTERM to the command via PR_SET_PDEATHSIG.
+"""
+import ctypes
+import os
+import signal
+import sys
+import time
+
+PR_SET_PDEATHSIG = 1
+_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+
+
+def _killpg(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: supervised COMMAND [ARGS...]", file=sys.stderr)
+        return 2
+
+    parent = os.getpid()
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        _libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+        if os.getppid() != parent:
+            os._exit(1)
+        os.execvp(sys.argv[1], sys.argv[1:])
+
+    stopping = False
+
+    def _stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    status = None
+    deadline = None
+    while True:
+        wpid, st = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            status = st
+            break
+        if stopping:
+            if deadline is None:
+                _killpg(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 30.0
+            elif time.monotonic() > deadline:
+                _killpg(pid, signal.SIGKILL)
+                deadline = float("inf")
+        time.sleep(0.2)
+
+    # Always reap any descendants left in the command's process group.
+    _killpg(pid, signal.SIGTERM)
+    time.sleep(0.2)
+    _killpg(pid, signal.SIGKILL)
+
+    if os.WIFSIGNALED(status):
+        return 128 + os.WTERMSIG(status)
+    if os.WIFEXITED(status):
+        return os.WEXITSTATUS(status)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

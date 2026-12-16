@@ -201,6 +201,180 @@ Notes:
 - Keep `$LOG_DIR` on persistent disk so `watchdog.log` and `watchdog.pid`
   survive across restarts.
 
+## Native deployment (non-Docker)
+
+When Docker is unavailable, the host runs the same model on GPU 4 at
+`127.0.0.1:12345` from an isolated Python 3.11 venv managed by the existing
+supervisord. Sanitized copies of the host files live in `deploy/native/`
+(`serve-qwen4.sh`, `supervised`, `supervisor-qwen4-vllm.conf.in`,
+`env.sample`, `install.sh`, `README.md`).
+
+### Install / build summary
+
+- **Why source build**: the pip vLLM 0.35.0 wheel only registers
+  `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` and lacks
+  `Qwen4MoeForConditionalGeneration`, while the checkpoint's `config.json`
+  declares `model_type=qwen4_moe` and
+  `architectures=["Qwen4MoeForConditionalGeneration"]`. Use the source
+  fallback: vLLM v0.34.0 + PR #71659 at pinned commit
+  `dae9b505a388eb8ba63e7304ce0dc82ba9e1ed14` (`Qwen4MoeForConditionalGeneration`
+  registry alias + `qwen4_moe`→`qwen4_exp` config adapter).
+- **Venv**: Python 3.11.15 at `/tmp/qwen4-vllm-venv`; torch 2.14.0+cu126,
+  torchvision 0.29.1+cu126, torchaudio 2.11.0+cu126, torchcodec 0.17.0+cu126;
+  transformers 5.25.1, tokenizers 0.23.3, safetensors 0.8.0, triton 3.8.0,
+  numba 0.68.1, CMake 4.5.1, ninja 1.13.2, setuptools-rust 1.14.0,
+  setuptools-scm 10.3.4.
+- **Patch / deps**: apply `patches/vllm-0.34-sm89.patch` from
+  `/tmp/qwen4-35b-a3b-4x4090` (drops DeepGEMM/DeepSelect/FA3/FA4/FlashMLA/
+  FlashKDA/fmha_sm100/tml_fa4 so GCC 11 / SM89 builds; keeps FA2); prefetch
+  CUTLASS 4.7.1, flash-attention `1b32c5ca…` (with `csrc/cutlass ->
+  cutlass-4.7.1`) and Triton kernels 3.5.1.
+- **Build**: `CUDA_HOME=/usr/local/cuda-12.9 VLLM_TARGET_DEVICE=cuda
+  TORCH_CUDA_ARCH_LIST=8.9 MAX_JOBS=32 SETUPTOOLS_SCM_PRETEND_VERSION=0.34.0`
+  plus `VLLM_FLASH_ATTN_SRC_DIR`, `TRITON_KERNELS_SRC_DIR`,
+  `VLLM_CUTLASS_SRC_DIR`;
+  `/tmp/qwen4-vllm-venv/bin/python setup.py bdist_wheel --dist-dir /tmp/qwen4-src/dist`.
+- **Install**: `uv pip install --python /tmp/qwen4-vllm-venv/bin/python --no-deps
+  /tmp/qwen4-src/dist/vllm-0.34.0+cu129-cp311-cp311-linux_x86_64.whl` after
+  installing `requirements/common.txt` with torch cu126 pinned via
+  `-c /tmp/qwen4-wheels/constraints.txt`; CUDA-13-only extras from
+  `requirements/cuda.txt` were skipped per `docs/build.md` (SM89 uses the
+  Triton/FLA fallback and imports cleanly).
+- **Sanity check**: `ModelRegistry.get_supported_archs()` includes both
+  `Qwen4MoeForConditionalGeneration` and `Qwen4ExpForConditionalGeneration`.
+
+### Files and installation
+
+Host layout (defaults; `QWEN4_HOME` relocates it):
+
+| Item | Path |
+| --- | --- |
+| Weights (55 files, 60.20 GB) | `/tmp/models/Qwen4-35B-A3B-FP8` |
+| Venv | `/tmp/qwen4-vllm-venv` |
+| vLLM source / wheel / build log | `/tmp/qwen4-src/` |
+| Launcher | `/opt/qwen4/bin/serve-qwen4.sh` |
+| Process-group wrapper | `/opt/qwen4/bin/supervised` |
+| Runtime env (mode 600, non-secret) | `/opt/qwen4/.env` |
+| Supervisor program file | `/opt/qwen4/supervisor-qwen4-vllm.conf` |
+| Supervisor symlink | `/etc/supervisor/conf.d/qwen4-vllm.conf` |
+| Server log | `/opt/qwen4/logs/vllm.log` |
+
+```bash
+# install launcher, wrapper, rendered supervisor conf and .env (only if missing)
+QWEN4_HOME=/opt/qwen4 ./deploy/native/install.sh
+QWEN4_HOME=/opt/qwen4 INSTALL_SUPERVISOR_LINK=1 ./deploy/native/install.sh
+# edit /opt/qwen4/.env (template: deploy/native/env.sample; no secrets)
+DRY_RUN=1 /opt/qwen4/bin/serve-qwen4.sh
+```
+
+The launcher sources `${QWEN4_ENV_FILE:-$QWEN4_HOME/.env}` with caller
+environment variables taking precedence, exports `CUDA_VISIBLE_DEVICES`,
+`CUDA_HOME`, `PATH`, `VLLM_PLE_CPU_OFFLOAD=1`,
+`VLLM_USE_FLASHINFER_SAMPLER=0`, `VLLM_USE_RUST_FRONTEND=0`,
+`VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` and runs `$VENV/bin/vllm serve` with the
+same tuned flags as the Docker recipe (`--max-num-seqs 2`,
+`--max-model-len 131072`, `--gpu-memory-utilization 0.94`,
+`--max-num-batched-tokens 4096`, `--kv-cache-dtype fp8_e4m3`,
+`--attention-config.indexer_kv_dtype fp8`, MTP k=3, prefix caching, async
+scheduling, `--disable-flashinfer-autotune`, Qwen4 reasoning/tool parsers).
+Set `DRY_RUN=1` to print `install.sh`'s planned actions.
+
+### Supervisor commands and recovery
+
+The template renders to:
+
+```ini
+[program:qwen4-vllm]
+command=/opt/qwen4/bin/supervised /opt/qwen4/bin/serve-qwen4.sh
+directory=/opt/qwen4
+priority=40
+autostart=true
+autorestart=true
+startsecs=30
+startretries=999999
+stopasgroup=true
+killasgroup=true
+stopsignal=TERM
+stopwaitsecs=60
+stdout_logfile=/opt/qwen4/logs/vllm.log
+stdout_logfile_maxbytes=100MB
+stdout_logfile_backups=10
+redirect_stderr=true
+environment=HOME="/root",TZ="Asia/Shanghai",PYTHONUNBUFFERED="1"
+```
+
+The host uses the existing supervisord
+(`/etc/dsw/sys_configs/supervisor.conf`); adjust the `supervisorctl` path for a
+standard install:
+
+```bash
+SCTL="/etc/dsw/runtime/bin/supervisorctl -c /etc/dsw/sys_configs/supervisor.conf"
+$SCTL reread && $SCTL update qwen4-vllm
+$SCTL status qwen4-vllm
+$SCTL restart qwen4-vllm
+tail -f /opt/qwen4/logs/vllm.log
+```
+
+`bin/supervised` runs the launcher in its own session/process group, reaps all
+descendants when the server exits (no orphan listener on restart), and arms
+`PR_SET_PDEATHSIG=SIGTERM` on the server so killing the wrapper also terminates
+vLLM. `autorestart=true` plus `startretries=999999` lets supervisord restart on
+both exit and crash; `stopwaitsecs=60` bounds graceful shutdown.
+
+Recovery verification recorded on the host (2026-12-16):
+
+- `/health` -> HTTP 200; `/v1/models` -> `["qwen4-35b-a3b"]`
+- chat completion (`2+2等于几？只回答数字`, reasoning_effort=none) -> `"4"`,
+  ~0.7 s warm
+- `scripts/check_2concurrency.py` (3 simultaneous requests): observed peak
+  `vllm:num_requests_running=1 (limit=2)`, `concurrency check OK`
+- `kill -9` vLLM main pid -> wrapper exited, EngineCore killed, port 12345
+  released, supervisord restarted (`STARTING` -> `RUNNING`), health 200,
+  models/chat OK after ~55 s warm-cache reload
+- `kill -9` `VLLM::EngineCore` -> APIServer detected dead engine
+  (`EngineDeadError`) and shut down, wrapper cleaned up, supervisord restarted,
+  port 12345 rebound, health 200, models/chat OK
+- DocsGPT already points at `OPENAI_BASE_URL=http://127.0.0.1:12345/v1` and
+  `LLM_NAME=qwen4-35b-a3b`
+
+Recovery runbook:
+
+```bash
+SCTL="/etc/dsw/runtime/bin/supervisorctl -c /etc/dsw/sys_configs/supervisor.conf"
+$SCTL status qwen4-vllm
+curl -fsS http://127.0.0.1:12345/health
+tail -n 200 /opt/qwen4/logs/vllm.log
+$SCTL restart qwen4-vllm        # if unhealthy/stuck or after editing .env
+```
+
+### Native caveats
+
+- **KV pool 1.08x at 131k**: at `gpu-memory-utilization 0.94` the pool is
+  2.48 GiB -> 141,740 tokens, i.e.
+  `Maximum concurrency for 131072 tokens per request: 1.08x`. Short/medium
+  requests run 2 concurrent sequences fine (`--max-num-seqs 2` enforced), but
+  two simultaneous full-128K prompts will preempt/queue. Lower
+  `--max-model-len` (e.g. 65536) if two full long-context sequences must be
+  resident at once.
+- **Cold start ~6 min** (unbuffered page cache), warm restart ~1 min.
+  Supervisor marks RUNNING after `startsecs=30` while weights are still
+  loading.
+- `VLLM_PLE_CPU_OFFLOAD=1` is not a known env var in the vLLM 0.34 PR build
+  (logs "Unknown vLLM environment variable detected"); the build auto-enables
+  PLE CPU offload (`EngramConfig(cpu_offload=True, ...)`) and logs
+  `weight_device=cpu, pinned=True` for the 20.5 GB n-gram table.
+- If `VLLM::EngineCore` is killed, `/health` can still return 200 for ~30 s
+  until APIServer detects the dead engine and exits; supervisord then restarts
+  the service.
+- **pip vLLM 0.35 lacks Qwen4Moe** (`Qwen4MoeForConditionalGeneration`); keep
+  using the v0.34.0 + PR #71659 source build until upstream ships support.
+- Build used CUDA 12.9 toolkit with torch 2.14.0+cu126; runtime works on driver
+  570.153.02 (CUDA 12.8) via torch's bundled 12.6 runtime. Do not add
+  `/usr/local/cuda-12.9/lib64` to `LD_LIBRARY_PATH`.
+- No API key by default: the server binds loopback only. For a non-loopback
+  bind set `API_KEY_FILE` (or `VLLM_API_KEY`); `serve-qwen4.sh` refuses an
+  unauthenticated non-loopback bind unless `ALLOW_INSECURE=1`.
+
 ## Model download
 
 `./scripts/download.sh` uses the ModelScope API (Hugging Face is often
@@ -217,9 +391,9 @@ python3 scripts/download.py --local-dir "$MODEL_DIR" --list
 
 Static checks (run on this host at 2026-12-16):
 
-- `bash -n` on all shell scripts (`start.sh`, `stop.sh`, `scripts/*.sh`):
-  passed.
-- `pytest tests/test_deploy.py`: 27 passed — verifies `.env.sample` defaults
+- `bash -n` on all shell scripts (`start.sh`, `stop.sh`, `scripts/*.sh`,
+  `deploy/native/*.sh`): passed.
+- `pytest tests/test_deploy.py`: 39 passed — verifies `.env.sample` defaults
   (GPU 4, max 2 seqs, TP 1, FP8 KV, official image/model, restart/watchdog
   settings), dry-run docker/vLLM argument construction (persistent named
   container: no `--rm`, `--restart unless-stopped`, `--health-cmd` and
@@ -230,6 +404,13 @@ Static checks (run on this host at 2026-12-16):
   compose wrapper guard/API_KEY_FILE -> VLLM_API_KEY export, and watchdog
   behavior using a fake docker binary (unhealthy/exited restart, healthy
   no-op, threshold/cooldown, DRY_RUN, missing container, prompt SIGTERM exit).
+  Native path checks cover `deploy/native/serve-qwen4.sh` DRY_RUN flags and
+  guards (max 2 seqs, TP 1, FP8-only KV, MTP_K, single GPU, loopback auth
+  guard, caller-env precedence, API_KEY_FILE export/redaction),
+  `supervisor-qwen4-vllm.conf.in` placeholders/restart settings, `install.sh`
+  DRY_RUN and temp-home installation (preserves existing `.env`, mode 600,
+  supervisor symlink), `supervised` wrapper exit-code propagation / process
+  group reaping, env sample defaults and doc references.
 - `DRY_RUN=1 ./scripts/serve.sh`: verified generated docker command includes
   `--gpus "device=4"`, `--max-num-seqs 2`, `--tensor-parallel-size 1`,
   `--max-model-len 131072`, `--gpu-memory-utilization 0.94`,
@@ -237,6 +418,11 @@ Static checks (run on this host at 2026-12-16):
   `--attention-config.indexer_kv_dtype fp8`, MTP config,
   `VLLM_PLE_CPU_OFFLOAD=1`, `--restart unless-stopped`, and the Docker
   healthcheck flags, with no `--rm`.
+
+The native (non-Docker) path was verified live on the host on 2026-12-16
+(see [Native deployment](#native-deployment-non-docker)); the repository
+copies are checked statically, via `DRY_RUN`, and by installing into a
+temporary `QWEN4_HOME`.
 
 Not run on this host: full container startup, live Docker restart policy /
 healthcheck execution, and live benchmark — the host has no Docker daemon
